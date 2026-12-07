@@ -33,6 +33,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -158,11 +159,12 @@ struct Context {
     const CabbirdHookServiceV1* hooks{};
     const CabbirdInputServiceV1* input{};
     CabbirdGenerationHandleV1 window{}, cleanup{};
-    CabbirdGenerationHandleV1 toggle_hotkey{};
+    std::atomic<CabbirdGenerationHandleV1> toggle_hotkey{};
     // Window-toggle binding state. Render and Game domains both read these; the callback writes.
     std::atomic_bool capture_active{false};
     std::atomic_bool hotkey_error{false};
-    Settings settings;
+    std::mutex settings_mutex;
+    Settings settings; // Snapshot and persistence are serialized across Game and Render.
     const Method* set_scale{};
     const Method* get_scale{};
     charscale::camera::Controller camera;
@@ -174,8 +176,6 @@ struct Context {
     // Arrow-key repeat timing. Game domain only.
     std::chrono::steady_clock::time_point arrow_next{};
     bool arrow_held{};
-    // Set when the factor changed outside the window, so the change is still saved.
-    std::atomic_bool arrow_dirty{false};
     std::atomic_bool refresh{false};
     // Published from the Game domain so the window can say why the controls do nothing: either
     // the build has no usable engine method, or an engine-facing service is missing. Both are
@@ -219,7 +219,8 @@ void CABBIRD_CALL OnToggleHotkey(void* raw, CabbirdGenerationHandleV1 handle,
         // A rebind in progress owns the keyboard: the key being pressed is the new binding, not
         // a request to toggle.
         if (c.capture_active.load()) return;
-        if (handle.id == 0 || handle.id != c.toggle_hotkey.id) return;
+        const auto active = c.toggle_hotkey.load();
+        if (handle.id == 0 || handle.id != active.id || handle.generation != active.generation) return;
         if (!c.windows || !c.windows->toggle || c.window.id == 0) return;
         static_cast<void>(c.windows->toggle(c.windows->user, c.window));
     } catch (...) {
@@ -243,14 +244,15 @@ CabbirdStatusV1 BindToggleHotkey(Context& c, const std::uint32_t key) {
             c.input->register_hotkey(c.input->user, &spec, OnToggleHotkey, &c, &next);
         if (!Succeeded(status)) return status;
     }
-    if (c.toggle_hotkey.id != 0) {
-        const auto status = c.input->release_hotkey(c.input->user, c.toggle_hotkey);
+    const auto previous = c.toggle_hotkey.load();
+    if (previous.id != 0) {
+        const auto status = c.input->release_hotkey(c.input->user, previous);
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
             if (next.id != 0) static_cast<void>(c.input->release_hotkey(c.input->user, next));
             return status;
         }
     }
-    c.toggle_hotkey = next;
+    c.toggle_hotkey.store(next);
     return Ok();
 }
 
@@ -300,16 +302,14 @@ bool Resolve(Runtime& runtime, Context& c) noexcept {
 
 bool ReadScale(Runtime& runtime, const CabbirdIl2CppApiV1* api, const Method* method, Object* transform,
                float value[3]) noexcept {
-    if (!method || !transform) return false;
+    if (!api || !api->il2cpp_object_unbox || !method || !transform) return false;
     Object* boxed{};
     if (!runtime.Invoke(method, transform, nullptr, &boxed) || !boxed) return false;
-    const auto* unboxed = static_cast<const float*>(api->il2cpp_object_unbox(boxed));
-    if (!unboxed || !std::isfinite(unboxed[0]) || !std::isfinite(unboxed[1]) ||
-        !std::isfinite(unboxed[2]))
-        return false;
-    value[0] = unboxed[0];
-    value[1] = unboxed[1];
-    value[2] = unboxed[2];
+    charscale::camera::Vec3 unboxed{};
+    if (!charscale::camera::seh::UnboxVec3(api, boxed, unboxed)) return false;
+    value[0] = unboxed.x;
+    value[1] = unboxed.y;
+    value[2] = unboxed.z;
     return true;
 }
 
@@ -349,6 +349,7 @@ bool ScaleTo(Runtime& runtime, const CabbirdIl2CppApiV1* api, Context& c, const 
     if (!ReadScale(runtime, api, c.get_scale, transform, current)) return false;
     const Vec3f observed{current[0], current[1], current[2]};
     ScaleRecord& record = c.records.Observe(data, transform_id, observed);
+    if (record.yielded) return true;
     const Vec3f target = ScaleRecords::Target(record, factor);
     // A no-op write is still success: the scale already is what the caller asked for.
     if (charscale::SameVec(observed, target)) return true;
@@ -407,6 +408,7 @@ CabbirdStatusV1 CABBIRD_CALL Apply(void* raw, const CabbirdIl2CppApiV1* api) noe
 bool RestoreAll(Runtime& runtime, const CabbirdIl2CppApiV1* api, Context& c) noexcept {
     bool complete = true;
     for (auto& record : c.records.all()) {
+        if (record.yielded) continue;
         CabbirdUnityTransformResolveRequestV1 request{sizeof(request)};
         request.data = record.data;
         CabbirdUnityTransformHandleV1 handle{sizeof(handle)};
@@ -437,10 +439,13 @@ CabbirdStatusV1 CABBIRD_CALL Restore(void* raw, const CabbirdIl2CppApiV1* api) n
         auto& c = *static_cast<Context*>(raw);
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 1)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        if (c.records.size() == 0) return Ok();
         Runtime runtime(*api);
+        const bool camera_restored = c.camera.Restore(runtime);
+        if (c.records.size() == 0)
+            return camera_restored ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         if (!Resolve(runtime, c)) return Status(CABBIRD_STATUS_V1_NOT_FOUND);
-        return RestoreAll(runtime, api, c) ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+        const bool scales_restored = RestoreAll(runtime, api, c);
+        return camera_restored && scales_restored ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -452,7 +457,6 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     c.enabled.store(false);
     c.follow_camera.store(false);
     c.camera.SetOffset(0.0);
-    if (c.records.size() == 0) return Ok();
     const auto status = c.il2cpp->with_runtime(c.il2cpp->user, Restore, &c);
     if (!Succeeded(status))
         LogOnce(c, c.cleanup_failure_logged, "log.restore_failed",
@@ -460,8 +464,18 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     return status;
 }
 
-// Camera follow runs on the Game domain, and only to republish what the render hook reads. The
-// hook itself does the per-frame work; this keeps its cached pointers current across scene loads.
+CabbirdStatusV1 CABBIRD_CALL RestoreCamera(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    try {
+        if (!api || api->struct_size < sizeof(*api) || api->api_version != 1)
+            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        auto& c = *static_cast<Context*>(raw);
+        return c.camera.Restore(Runtime(*api)) ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+}
+
+// Both publication and the post-LateUpdate hook run on the Game domain.
 CabbirdStatusV1 CABBIRD_CALL UpdateCamera(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
@@ -476,9 +490,7 @@ CabbirdStatusV1 CABBIRD_CALL UpdateCamera(void* raw, const CabbirdIl2CppApiV1* a
         // The caller reports only the permanent ones.
         const auto published = c.camera.Publish(c.metadata, runtime);
         if (!Succeeded(published)) return published;
-        // The hook is installed once and stays: it renders unchanged whenever the offset is zero,
-        // so a later scene load needs no re-installation. Install reports WHY it failed, because
-        // the window distinguishes a missing method from another plugin owning the entry point.
+        // Install only while follow is requested; disabling follow relinquishes the entry point.
         return c.camera.Install(c.hooks);
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
@@ -487,8 +499,11 @@ CabbirdStatusV1 CABBIRD_CALL UpdateCamera(void* raw, const CabbirdIl2CppApiV1* a
 
 // Arrow keys change the factor while the plugin is enabled. Reads the host's key bitmap, so it
 // needs no hotkey registration and cannot conflict with another plugin's bindings.
-void StepFromArrows(Context& c) noexcept {
-    if (!c.settings.arrows) return;
+void StepFromArrows(Context& c) {
+    {
+        std::scoped_lock lock(c.settings_mutex);
+        if (!c.settings.arrows) return;
+    }
     if (!c.input || !c.input->snapshot) return;
     CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
     if (!Succeeded(c.input->snapshot(c.input->user, &snapshot))) return;
@@ -515,7 +530,9 @@ void StepFromArrows(Context& c) noexcept {
         c.arrow_next = now + kArrowRepeat;
     }
     const double step = right ? kArrowStep : 1.0 / kArrowStep;
-    const double requested = c.factor.load() * step;
+    std::scoped_lock lock(c.settings_mutex);
+    if (!c.settings.arrows || !c.settings.enabled) return;
+    const double requested = c.settings.factor * step;
     const double clamped = requested < kMinimumFactor ? kMinimumFactor : requested;
     if (!std::isfinite(clamped)) return;
     c.factor.store(clamped);
@@ -523,7 +540,9 @@ void StepFromArrows(Context& c) noexcept {
     // arrow-key change must survive a restart exactly like a drag does.
     c.settings.factor = clamped;
     c.refresh.store(true);
-    c.arrow_dirty.store(true);
+    if (!c.config.Queue(Json(c.settings)))
+        LogOnce(c, c.save_failure_logged, "log.save_failed",
+                "Character scale settings could not be queued for saving.");
 }
 
 void CABBIRD_CALL Update(void* raw, double) noexcept {
@@ -531,12 +550,17 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         auto& c = *static_cast<Context*>(raw);
         if (c.enabled.load()) StepFromArrows(c);
         if (c.refresh.exchange(false)) c.nextApply = {};
-        // An arrow-key step changes the factor with the window possibly closed, so it is saved here
-        // rather than only in the window's change path.
-        if (c.arrow_dirty.exchange(false)) {
-            if (!c.config.Queue(Json(c.settings)))
-                LogOnce(c, c.save_failure_logged, "log.save_failed",
-                        "Character scale settings could not be queued for saving.");
+        if (!c.enabled.load() || !c.follow_camera.load()) {
+            c.base_distance_valid = false;
+            if (c.camera.Active()) {
+                const auto restored = c.il2cpp->with_runtime(c.il2cpp->user, RestoreCamera, &c);
+                const auto released = c.camera.Release(c.hooks);
+                if (!Succeeded(restored) || !Succeeded(released))
+                    LogOnce(c, c.camera_failure_logged, "log.camera_failed",
+                            "Character scale could not enable camera follow.");
+            }
+            c.camera_conflict.store(false);
+            c.camera_unavailable.store(false);
         }
         if (!c.enabled.load()) {
             // One restore pass per disable: the table is cleared afterwards, because re-writing a
@@ -616,6 +640,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
         }
         c.camera.SetOffset(offset);
+        if (!c.follow_camera.load()) return;
         const auto camera_status = c.il2cpp->with_runtime(c.il2cpp->user, UpdateCamera, &c);
         // Each failure is a different thing for the user, so each gets its own state:
         //   * CONFLICT  -- another plugin owns RunAfterLateUpdate (BetterPose hooks it too);
@@ -647,9 +672,21 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
     }
 }
 
-void DrawContent(Context& c) {
+std::string KeyName(Context& c, std::uint32_t key) {
+    if (key == 0) return c.text.Text("hotkey.none", "Unassigned");
+    const auto scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
+    const LONG parameter = static_cast<LONG>((scan & 0xffu) << 16u) |
+                           ((scan & 0xff00u) ? (1L << 24u) : 0);
+    wchar_t name[64]{};
+    const int count = GetKeyNameTextW(parameter, name, static_cast<int>(std::size(name)));
+    char utf8[256]{};
+    const int bytes = count > 0 ? WideCharToMultiByte(CP_UTF8, 0, name, count, utf8,
+                                                     sizeof(utf8), nullptr, nullptr) : 0;
+    return bytes > 0 ? std::string(utf8, bytes) : std::to_string(key);
+}
+
+void DrawContent(Context& c, Settings& s) {
     const auto* ui = c.ui;
-    auto& s = c.settings;
     ui->checkbox(ui->user, StringView(c.text.Text("settings.enabled", "Scale the character model")),
                  &s.enabled);
     // The slider covers the current factor, so the knob sits inside the track and dragging never
@@ -684,17 +721,27 @@ void DrawContent(Context& c) {
     {
         std::string label = capturing ? c.text.Text("hotkey.capture", "Press a key...")
                                       : Format(c.text, "hotkey.toggle", "Window toggle key: {0}",
-                                               {s.toggle_key == 0
-                                                    ? c.text.Text("hotkey.none", "Unassigned")
-                                                    : std::to_string(s.toggle_key)});
+                                               {KeyName(c, s.toggle_key)});
         label += "###character-scale.toggle-key";
         if (ui->button(ui->user, StringView(label), 0.0f, 0.0f)) {
             c.capture_active.store(!capturing);
             c.hotkey_error.store(false);
         }
     }
-    if (c.capture_active.load() && c.input && c.input->was_pressed) {
-        for (std::uint32_t key = 1; key < 255; ++key) {
+    if (s.toggle_key != 0 &&
+        ui->button(ui->user, StringView(c.text.Text("hotkey.clear", "Clear hotkey")), 0.0f, 0.0f)) {
+        if (Succeeded(BindToggleHotkey(c, 0))) {
+            s.toggle_key = 0;
+            c.capture_active.store(false);
+            c.hotkey_error.store(false);
+        } else c.hotkey_error.store(true);
+    }
+    // Use the capture state at the start of this frame, excluding the activation click.
+    if (capturing && c.capture_active.load() && c.input && c.input->was_pressed) {
+        for (std::uint32_t key = VK_BACK; key < 255; ++key) {
+            if (key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU ||
+                (key >= VK_LSHIFT && key <= VK_RMENU) || key == VK_LWIN || key == VK_RWIN)
+                continue;
             int pressed = 0;
             if (!Succeeded(c.input->was_pressed(c.input->user, key, &pressed)) || !pressed) continue;
             if (key == VK_ESCAPE) {
@@ -747,14 +794,23 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             ~EndWindow() { static_cast<void>(c.windows->end(c.windows->user, c.window)); }
         } end{c};
         if (!visible) return;
-        const auto before = c.settings;
-        DrawContent(c);
-        if (c.settings != before && Valid(c.settings)) {
-                c.enabled.store(c.settings.enabled);
+        Settings before;
+        {
+            std::scoped_lock lock(c.settings_mutex);
+            before = c.settings;
+        }
+        auto edited = before;
+        DrawContent(c, edited);
+        if (edited != before && Valid(edited)) {
+            std::scoped_lock lock(c.settings_mutex);
+            // Merge only edited fields: an arrow step during Draw must survive unrelated UI edits.
+            if (edited.enabled != before.enabled) c.settings.enabled = edited.enabled;
+            if (edited.factor != before.factor) c.settings.factor = edited.factor;
+            if (edited.camera != before.camera) c.settings.camera = edited.camera;
+            if (edited.arrows != before.arrows) c.settings.arrows = edited.arrows;
+            if (edited.toggle_key != before.toggle_key) c.settings.toggle_key = edited.toggle_key;
+            c.enabled.store(c.settings.enabled != 0);
             c.factor.store(c.settings.factor);
-            c.follow_camera.store(c.settings.camera != 0);
-            c.refresh.store(true);
-            if (!c.config.Queue(Json(c.settings)))
             c.follow_camera.store(c.settings.camera != 0);
             c.refresh.store(true);
             if (!c.config.Queue(Json(c.settings)))
@@ -812,12 +868,6 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->enabled.store(c->settings.enabled);
         c->factor.store(c->settings.factor);
         c->follow_camera.store(c->settings.camera != 0);
-        // The saved binding is restored here; a key that another plugin already owns simply
-        // fails to bind and the window reports it, rather than blocking the whole plugin.
-        if (c->settings.toggle_key != 0 && c->input && !Succeeded(BindToggleHotkey(*c, c->settings.toggle_key))) {
-            c->hotkey_error.store(true);
-            c->settings.toggle_key = 0;
-        }
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(),
                                                                  &c->cleanup);
         if (!Succeeded(cleanup)) return cleanup;
@@ -843,7 +893,11 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.maximum_width = 8192;
         spec.maximum_height = 8192;
         spec.default_open = 1;
-        return c.windows->register_window(c.windows->user, &spec, &c.window);
+        const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
+        if (!Succeeded(status)) return status;
+        if (c.settings.toggle_key != 0 && !Succeeded(BindToggleHotkey(c, c.settings.toggle_key)))
+            c.hotkey_error.store(true);
+        return Ok();
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -854,14 +908,15 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.enabled.store(false);
         c.follow_camera.store(false);
-        // The hook is a render-domain resource: release it before anything else, and only then
-        // let the cleanup pass run.
-        c.camera.Release(c.hooks);
-        if (c.toggle_hotkey.id != 0 && c.input && c.input->release_hotkey) {
-            const auto status = c.input->release_hotkey(c.input->user, c.toggle_hotkey);
-            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.toggle_hotkey = {};
+        // Game cleanup has already restored Unity state; Lifecycle only releases drained resources.
+        auto result = c.camera.Release(c.hooks);
+        const auto hotkey = c.toggle_hotkey.load();
+        if (hotkey.id != 0 && c.input && c.input->release_hotkey) {
+            const auto status = c.input->release_hotkey(c.input->user, hotkey);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.toggle_hotkey.store({});
+            else if (Succeeded(result)) result = status;
         }
-        auto result = c.config.Stop() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+        if (!c.config.Stop() && Succeeded(result)) result = Status(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id) {
             const auto status = c.windows->release_window(c.windows->user, c.window);
             if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};

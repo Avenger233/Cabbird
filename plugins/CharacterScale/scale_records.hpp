@@ -15,11 +15,11 @@
 #pragma once
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -43,11 +43,16 @@ struct ScaleRecord {
     std::uint64_t transform{};
     Vec3f original{1.0f, 1.0f, 1.0f};
     Vec3f applied{1.0f, 1.0f, 1.0f};
+    bool yielded{};
     std::chrono::steady_clock::time_point seen{};
 };
 
 inline bool SameVec(const Vec3f& a, const Vec3f& b) noexcept {
-    return std::memcmp(&a, &b, sizeof(Vec3f)) == 0;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const float scale = std::max({1.0f, std::fabs(a.Axis(axis)), std::fabs(b.Axis(axis))});
+        if (std::fabs(a.Axis(axis) - b.Axis(axis)) > 1e-4f * scale) return false;
+    }
+    return true;
 }
 
 // A bounded table: characters and photo models churn, and an unbounded map of dead addresses
@@ -72,15 +77,18 @@ class ScaleRecords {
     // The two conditions below are the whole point of the table:
     //   * a different `data` on the same transform means the object address was REUSED by another
     //     entity, so the scale in front of us belongs to that new entity and is its baseline;
-    //   * a value that is not what we wrote means the game replaced the scale itself, so that
-    //     value is the baseline to restore to rather than the one we remember.
+    //   * a meaningful game write yields this target until disable/re-enable, rather than
+    //     multiplying an animation's adjustment to our already-scaled value again.
     ScaleRecord& Observe(const std::uint64_t data, const std::uint64_t transform,
                          const Vec3f& current) {
         ScaleRecord* record = Find(transform);
-        if (record != nullptr && (record->data != data || !SameVec(current, record->applied))) {
+        if (record != nullptr && record->data != data) {
             record->data = data;
             record->original = current;
             record->applied = current;
+            record->yielded = false;
+        } else if (record != nullptr && !SameVec(current, record->applied)) {
+            record->yielded = true;
         }
         if (record == nullptr) {
             EvictOldest();
@@ -115,6 +123,7 @@ class ScaleRecords {
     // The largest per-axis ratio, which is what the eye reads as the model's size. A non-uniform
     // localScale has no single ratio, and this is the only one that stays meaningful.
     static double Ratio(const ScaleRecord& record) noexcept {
+        if (record.yielded) return 1.0;
         double ratio = 1.0;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             const double original = record.original.Axis(axis);

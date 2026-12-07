@@ -21,6 +21,7 @@
     "log.camera_not_installed": "角色模型放大：LateUpdate 后钩子未能安装，相机跟随无法运行",
     "status.camera_conflict": "相机跟随已停用：另一个插件占用了 LateUpdate 后的钩子",
     "hotkey.toggle": "窗口快捷键：{0}",
+    "hotkey.clear": "清除快捷键",
     "hotkey.none": "未绑定",
     "hotkey.capture": "按下按键…",
     "hotkey.error": "无法绑定该快捷键，可能已被占用",

@@ -87,6 +87,18 @@ using AfterLateFn = void (CABBIRD_CALL*)(const Method*);
 
 namespace seh {
 
+inline bool UnboxVec3(const CabbirdIl2CppApiV1* api, Object* boxed, Vec3& out) noexcept {
+    if (!api || !api->il2cpp_object_unbox || !boxed) return false;
+    __try {
+        const void* value = api->il2cpp_object_unbox(boxed);
+        if (!value) return false;
+        std::memcpy(&out, value, sizeof(out));
+        return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 inline bool ReadPtr(std::uintptr_t address, std::uintptr_t& out) noexcept {
     __try {
         std::memcpy(&out, reinterpret_cast<const void*>(address), sizeof(out));
@@ -184,8 +196,8 @@ inline Entry ResolveVerified(const CabbirdUnityMetadataServiceV1* metadata, cons
     return entry;
 }
 
-// Everything the detour is allowed to touch. Plain atomics only: the body runs inside the game
-// thread's LateUpdate and may not allocate or lock.
+// Shared controls are atomic; position tracking belongs to the Game thread. The LateUpdate
+// body performs no allocation or locking.
 struct State {
     std::atomic<Object*> camera{nullptr};
     std::atomic<Object*> transform{nullptr};
@@ -199,19 +211,22 @@ struct State {
     std::atomic<const Method*> get_position_method{nullptr};
     std::atomic<const Method*> set_position_method{nullptr};
     std::atomic<const Method*> get_rotation_method{nullptr};
-    std::atomic<std::uintptr_t> hook_original{0};
+    // Host output storage: written before the hook is enabled, unchanged until it is drained.
+    std::uintptr_t hook_original{};
+    CabbirdGenerationHandleV1 hook{};
+    const CabbirdHookServiceV1* hooks{};
     // The thread that ran the install. LateUpdate is a game-thread callback; anything else
     // calling the same entry would make the direct native calls unsafe.
     std::atomic<std::uint32_t> game_thread{0};
     std::atomic<bool> running{false};
-    // The last write this plugin made, and the value it was based on. Game thread only; kept in
-    // atomics so the diagnostic counter next to it stays consistent.
+    // Published diagnostics; position tracking below is Game-thread-only.
     std::atomic<std::uint64_t> applied_frames{0};
 
     // Base tracking lives here rather than in Controller so the detour reads one object.
     Vec3 written{};
     Vec3 base{};
     bool has_write{};
+    Object* written_transform{}; // Protected by the pinned transform handle, Game domain only.
     // The game's OWN camera position for the latest pass, published for the Game domain.
     //
     // This is the one camera position that never contains this plugin's write: it is what the
@@ -302,6 +317,7 @@ inline void CABBIRD_CALL Detour(const Method* method, State* state,
         state->has_natural.store(false, std::memory_order_release);
         return;
     }
+    if (state->written_transform != transform) state->has_write = false;
     Vec3 live{};
     Quat rotation{};
     if (!ReadPosition(*state, transform, live) || !ReadRotation(*state, transform, rotation)) {
@@ -336,11 +352,12 @@ inline void CABBIRD_CALL Detour(const Method* method, State* state,
     state->written = moved;
     state->base = base;
     state->has_write = true;
+    state->written_transform = transform;
     state->applied_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
 // The one static the detour needs. A hook body has no user pointer, so the active instance is
-// published here once every field it reads is valid, and cleared before the hook is released.
+// published before create; host output slots are filled before enable, and cleared after drain.
 inline std::atomic<State*> g_active{nullptr};
 
 // Game-domain half: resolve, verify, publish, install, release.
@@ -352,13 +369,12 @@ struct Controller {
     const Method* get_transform{};
     // The value-returning getter, used only to check the direct call's ABI.
     const Method* plain_get_position{};
-    CabbirdGenerationHandleV1 hook{};
-    std::uintptr_t hook_original{0};
+    CabbirdIl2CppGCHandleV1 camera_handle{};
+    CabbirdIl2CppGCHandleV1 transform_handle{};
     bool attempted{};
     bool installed{};
     bool abi_verified{};
     // Why the last install attempt failed, for the window and the log. Not persisted state.
-    const char* last_error{};
     CabbirdStatusV1 last_status{};
 
     std::uint64_t AppliedFrames() const noexcept {
@@ -366,6 +382,7 @@ struct Controller {
     }
 
     bool Installed() const noexcept { return installed; }
+    bool Active() const noexcept { return installed || attempted || camera_handle || transform_handle; }
 
     // The game's own camera position from the latest detour pass, or false when none is known.
     // Read from the Game domain; the detour publishes it on the game thread.
@@ -382,7 +399,7 @@ struct Controller {
     // calling into the runtime.
     bool Resolve(const CabbirdUnityMetadataServiceV1* metadata, const Runtime& runtime) {
         if (state.get_position_method.load() && state.set_position_method.load() &&
-            state.get_rotation_method.load() && after_late_update.valid())
+            state.get_rotation_method.load() && after_late_update.valid() && state.has_cached_ptr.load())
             return true;
         if (!runtime.FindClassAnyImage("UnityEngine", "Transform") ||
             !runtime.FindClassAnyImage("UnityEngine", "Camera"))
@@ -436,71 +453,91 @@ struct Controller {
     // same `*_Injected` entry the detour will call.
     bool VerifyAbi(const CabbirdIl2CppApiV1* api, const Runtime& runtime) {
         if (abi_verified) return true;
-        if (!api || !plain_get_position) return false;
+        if (!api || !api->il2cpp_object_unbox || !plain_get_position) return false;
         Object* transform = state.transform.load(std::memory_order_acquire);
         if (!transform) return false;
         Vec3 direct{};
         if (!ReadPosition(state, transform, direct)) return false;
         Object* boxed = nullptr;
         if (!runtime.Invoke(plain_get_position, transform, nullptr, &boxed) || !boxed) return false;
-        const auto* managed = static_cast<const float*>(api->il2cpp_object_unbox(boxed));
-        if (!managed) return false;
-        const bool match = std::fabs(direct.x - managed[0]) < 1e-2f &&
-                           std::fabs(direct.y - managed[1]) < 1e-2f &&
-                           std::fabs(direct.z - managed[2]) < 1e-2f;
+        Vec3 managed{};
+        if (!seh::UnboxVec3(api, boxed, managed)) return false;
+        const bool match = std::fabs(direct.x - managed.x) < 1e-2f &&
+                           std::fabs(direct.y - managed.y) < 1e-2f &&
+                           std::fabs(direct.z - managed.z) < 1e-2f;
         abi_verified = match;
         return match;
     }
 
-    // Resolves the camera handles for this frame and publishes them. Called from on_update; the
-    // detour only reads them.
+    // Restore only a position still owned by this plugin, on the Game domain.
+    bool RestorePosition() noexcept {
+        bool restored = true;
+        Object* transform = state.transform.load(std::memory_order_relaxed);
+        if (state.has_write && state.written_transform == transform && Alive(state, transform)) {
+            Vec3 live{};
+            restored = ReadPosition(state, transform, live);
+            if (restored && SameVec(live, state.written))
+                restored = WritePosition(state, transform, state.base);
+        }
+        if (restored) state.has_write = false;
+        state.has_natural.store(false, std::memory_order_release);
+        return restored;
+    }
+
+    // Pinned handles keep both managed wrappers alive across Update and LateUpdate.
+    // Only Game callbacks touch these handles or Unity state.
+    bool Restore(const Runtime& runtime) noexcept {
+        state.running.store(false, std::memory_order_release);
+        if (!RestorePosition()) return false;
+        state.camera.store(nullptr, std::memory_order_release);
+        state.transform.store(nullptr, std::memory_order_release);
+        const auto& api = runtime.Functions();
+        if (camera_handle) api.il2cpp_gchandle_free(camera_handle);
+        if (transform_handle) api.il2cpp_gchandle_free(transform_handle);
+        camera_handle = transform_handle = nullptr;
+        state.written_transform = nullptr;
+        return true;
+    }
+
     CabbirdStatusV1 Publish(const CabbirdUnityMetadataServiceV1* metadata, const Runtime& runtime) {
-        if (!Resolve(metadata, runtime)) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        if (!get_main) {
+        const auto& api = runtime.Functions();
+        if (!api.il2cpp_gchandle_new || !api.il2cpp_gchandle_free || !api.il2cpp_object_unbox ||
+            !Resolve(metadata, runtime))
+            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        if (!get_main)
             get_main = runtime.FindMethodBySignature(
                 runtime.FindClassAnyImage("UnityEngine", "Camera"), "get_main", {});
-        }
-        if (!get_transform) {
+        if (!get_transform)
             get_transform = runtime.FindMethodBySignature(
                 runtime.FindClassAnyImage("UnityEngine", "Component"), "get_transform", {});
-        }
         if (!get_main || !get_transform) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Object* camera = nullptr;
         Object* transform = nullptr;
-        // Anything below is transient: the camera has not spawned yet, or this scene has none.
-        // Reporting it as NOT_FOUND keeps a loading screen from flashing an error at the user.
         if (!runtime.Invoke(get_main, nullptr, nullptr, &camera) || !camera ||
-            !runtime.Invoke(get_transform, camera, nullptr, &transform) || !transform) {
-            state.camera.store(nullptr, std::memory_order_relaxed);
-            state.transform.store(nullptr, std::memory_order_relaxed);
-            state.has_write = false;
-            return Status(CABBIRD_STATUS_V1_NOT_FOUND);
+            !runtime.Invoke(get_transform, camera, nullptr, &transform) || !transform ||
+            !Alive(state, camera) || !Alive(state, transform)) {
+            return Restore(runtime) ? Status(CABBIRD_STATUS_V1_NOT_FOUND)
+                                    : Status(CABBIRD_STATUS_V1_FAILED);
         }
-        if (!Alive(state, camera) || !Alive(state, transform)) {
-            state.camera.store(nullptr, std::memory_order_relaxed);
-            state.transform.store(nullptr, std::memory_order_relaxed);
-            state.has_write = false;
-            return Status(CABBIRD_STATUS_V1_NOT_FOUND);
+        if (camera != state.camera.load() || transform != state.transform.load()) {
+            if (!Restore(runtime)) return Status(CABBIRD_STATUS_V1_FAILED);
+            camera_handle = api.il2cpp_gchandle_new(camera, true);
+            transform_handle = api.il2cpp_gchandle_new(transform, true);
+            if (!camera_handle || !transform_handle) {
+                static_cast<void>(Restore(runtime));
+                return Status(CABBIRD_STATUS_V1_FAILED);
+            }
+            state.camera.store(camera, std::memory_order_release);
+            state.transform.store(transform, std::memory_order_release);
         }
-        state.camera.store(camera, std::memory_order_release);
-        state.transform.store(transform, std::memory_order_release);
-        // Only now can the ABI of the direct call be checked, because it needs a live transform.
-        if (!VerifyAbi(&runtime.Functions(), runtime)) {
-            state.camera.store(nullptr, std::memory_order_relaxed);
-            state.transform.store(nullptr, std::memory_order_relaxed);
-            state.has_write = false;
-            return Status(CABBIRD_STATUS_V1_FAILED);
-        }
+        if (!VerifyAbi(&api, runtime)) return Status(CABBIRD_STATUS_V1_FAILED);
+        state.running.store(true, std::memory_order_release);
         return Status(CABBIRD_STATUS_V1_OK);
     }
 
     CabbirdStatusV1 Install(const CabbirdHookServiceV1* hooks) {
         if (installed) return Status(CABBIRD_STATUS_V1_OK);
         if (attempted) return last_status;
-        // Each of these is a different reason the feature cannot work, and the window shows the
-        // difference: a missing engine method is permanent for this build, an ABI mismatch means
-        // the direct calls are unsafe, and a taken entry point means another plugin got there
-        // first.
         if (!hooks || !hooks->create) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         if (!after_late_update.valid()) return Status(CABBIRD_STATUS_V1_NOT_FOUND);
         if (!abi_verified) return Status(CABBIRD_STATUS_V1_FAILED);
@@ -509,62 +546,41 @@ struct Controller {
                                      after_late_update.address,
                                      reinterpret_cast<void*>(&DetourEntry),
                                      StringView("cabbird.character-scale.after-late")};
-        std::uintptr_t original = 0;
-        const auto status = hooks->create(hooks->user, &request, &original, &hook);
-        if (!Succeeded(status) || original == 0 || hook.id == 0) {
-            // Another plugin may already own this entry point: BetterPose hooks
-            // `RunAfterLateUpdate` too, and the host allows one hook per target (a second
-            // `create` on the same address fails inside `targets_.emplace`). The honest outcome
-            // is "camera follow unavailable", not a fight over the target -- so the reason is
-            // kept, and the window can say which of the two cases it was.
-            hook = {};
-            last_error = Succeeded(status) ? "another plugin owns RunAfterLateUpdate"
-                                           : "hook creation failed";
-            // CONFLICT when the target is taken, FAILED otherwise: the caller reports these
-            // differently, because only one of them is something the user can fix by disabling
-            // another plugin.
-            last_status = Succeeded(status) ? Status(CABBIRD_STATUS_V1_CONFLICT)
-                                           : Status(CABBIRD_STATUS_V1_FAILED);
+        state.game_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        state.hooks = hooks;
+        g_active.store(&state, std::memory_order_release);
+        // These exact output slots outlive the hook. The host fills both before Enable,
+        // so even a detour entered inside create can acquire its lease and call original.
+        const auto status = hooks->create(hooks->user, &request, &state.hook_original, &state.hook);
+        if (!Succeeded(status) || state.hook_original == 0 || state.hook.id == 0) {
+            g_active.store(nullptr, std::memory_order_release);
+            last_status = Status(status.code == CABBIRD_STATUS_V1_CONFLICT
+                                     ? CABBIRD_STATUS_V1_CONFLICT : CABBIRD_STATUS_V1_FAILED);
             return last_status;
         }
-        hook_original = original;
-        state.hook_original.store(original, std::memory_order_release);
-        state.game_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-        state.running.store(true, std::memory_order_release);
-        // The detour needs the service and the handle for its callback lease; publish both before
-        // the state, because the state is what makes the detour reachable.
-        g_hooks.store(hooks, std::memory_order_release);
-        g_hook.store(hook, std::memory_order_release);
-        g_active.store(&state, std::memory_order_release);
         installed = true;
         last_status = Status(CABBIRD_STATUS_V1_OK);
         return last_status;
     }
 
-    void Release(const CabbirdHookServiceV1* hooks) noexcept {
+    // Lifecycle-safe: Unity restoration and GC handle release happen in Game cleanup.
+    CabbirdStatusV1 Release(const CabbirdHookServiceV1* hooks) noexcept {
         state.running.store(false, std::memory_order_release);
-        // Undo a write this plugin still owns before the hook goes away: after Release nothing
-        // will run, so a camera left at our offset would stay there.
-        if (state.has_write) {
-            Object* transform = state.transform.load(std::memory_order_relaxed);
-            if (transform && Alive(state, transform))
-                static_cast<void>(WritePosition(state, transform, state.base));
-            state.has_write = false;
+        if (installed && hooks && hooks->release && state.hook.id != 0) {
+            const auto status = hooks->release(hooks->user, state.hook);
+            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
         }
-        if (installed && hooks && hooks->release && hook.id != 0)
-            static_cast<void>(hooks->release(hooks->user, hook));
-        hook = {};
-        hook_original = 0;
+        // No callback can read these output slots after release has drained the hook.
+        if (g_active.load(std::memory_order_acquire) == &state)
+            g_active.store(nullptr, std::memory_order_release);
+        state.hook = {};
+        state.hook_original = 0;
+        state.hooks = nullptr;
         installed = false;
         attempted = false;
         state.offset.store(0.0, std::memory_order_relaxed);
-        state.hook_original.store(0, std::memory_order_release);
         state.game_thread.store(0, std::memory_order_relaxed);
-        // Cleared in reverse publication order: the state goes first, so no detour can still be
-        // reading the service or the handle when they are reset.
-        g_active.store(nullptr, std::memory_order_release);
-        g_hook.store({}, std::memory_order_release);
-        g_hooks.store(nullptr, std::memory_order_release);
+        return Status(CABBIRD_STATUS_V1_OK);
     }
 
     void SetOffset(double value) noexcept {
@@ -578,12 +594,9 @@ struct Controller {
     static void CABBIRD_CALL DetourEntry(const Method* method) noexcept {
         auto* state = g_active.load(std::memory_order_acquire);
         if (state == nullptr) return;
-        Detour(method, state, state->hook_original.load(std::memory_order_acquire),
-               g_hooks.load(std::memory_order_acquire), g_hook.load(std::memory_order_acquire));
+        Detour(method, state, state->hook_original, state->hooks, state->hook);
     }
 
-    static inline std::atomic<const CabbirdHookServiceV1*> g_hooks{nullptr};
-    static inline std::atomic<CabbirdGenerationHandleV1> g_hook{};
 };
 
 }  // namespace charscale::camera
