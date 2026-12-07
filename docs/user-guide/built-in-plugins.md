@@ -16,6 +16,7 @@
 | Entity Teleport | `cabbird.entity-teleport` | 筛选实体、指定坐标或带到玩家身边 |
 | Move Speed | `cabbird.move-speed` | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 全局速度（Global Speed） | `cabbird.global-speed` | 缩放全局时间速度 |
+| 角色模型放大（Character Scale） | `cabbird.character-scale` | 放大或缩小当前受控角色的模型，可让相机跟随 |
 | Story Tools | `cabbird.story-tools` | 剧情跳过、自动播放与播放速度 |
 | Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
@@ -46,6 +47,7 @@
 | Entity Teleport | `config-entity-teleport-settings.json` |
 | Move Speed | `config-movement-settings.json` |
 | 全局速度（Global Speed） | `config-global-speed-settings.json` |
+| 角色模型放大（Character Scale） | `config-character-scale-settings.json` |
 | 必定暴击（Always Crit） | `config-always-crit-settings.json` |
 | Story Tools | `config-settings.json` |
 | Free Flight | `config-free-flight-settings.json` |
@@ -59,7 +61,7 @@
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
-Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、帧率解锁（FPS Unlock）、全局速度（Global Speed）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
+Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools、帧率解锁（FPS Unlock）、全局速度（Global Speed）、角色模型放大（Character Scale）和必定暴击（Always Crit）使用宿主管理的窗口，其位置、尺寸与开合状态另存于
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
@@ -131,6 +133,54 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 启用或调整倍率时应用设置，游戏暂停时等恢复运行再应用。游戏之后改写时间比例时，插件让出控制。
 取消启用、重置或停止插件时，只有当前时间比例仍由插件控制，才恢复应用前的值。恢复失败逐帧重试。
 需要只改移动而不改全局时间时使用 Move Speed，两者不互相替代。保存项：启用状态与倍率。
+
+## 角色模型放大（Character Scale）
+
+通过 `UnityEngine.Transform.localScale` 放大或缩小当前受控角色的模型，默认 2，**没有上限**。
+滑块和“精确倍率”输入框同时提供：滑块是粗调，拖动范围只在倍率超出已有范围时按数量级扩大一次，
+因此不会把输入的大值夹回去；要精确值或远超当前范围的值直接用输入框填写。
+下限为 0.01——零缩放会让 Unity 的矩阵运算除以零。
+写入的是角色根节点的本地缩放，模型下的骨骼与网格整体跟着变化；该节点上的碰撞组件也会随缩放变化。
+引擎把缩放存成 float，因此倍率乘以原始尺寸后按最大有限值截断，不会写出无穷大。
+启用或调整倍率时应用设置；切换角色或场景后自动跟随新的角色根节点重新应用。
+游戏之后改写缩放时，插件让出控制并以游戏当前值作为新的原始尺寸。
+取消启用、重置或停止插件时，只有缩放仍是插件写入的值，才恢复应用前的尺寸；目标消失时无需恢复。
+保存项：启用状态、倍率与相机跟随开关。
+
+**每个被缩放的模型各记一份原始尺寸**，所以拍照模式这类独立模型与大世界角色互不覆盖。
+进出拍照模式来回多次，大世界角色都保持设定倍率，不会叠加成 2 倍再 2 倍。
+该记录表上限为 16 个目标，超出时淘汰最久未见的条目，且不对其写回——通常那已经是不存在的对象。
+
+**相机随模型后退**是可选项，默认关闭。开启后插件在主相机渲染调用前把相机沿视线后退，渲染完成后
+立刻写回原位置，因此不会逐帧累加。
+
+后退量是**相机到角色距离 ×（实际倍率 − 1）**，不是固定米数。屏幕上的大小取决于「模型尺寸 / 相机距离」，
+要保持它就必须让距离随倍率等比增长；用固定米数在 2 倍时只会后退约 1 米，而第三人称相机通常已在
+5–8 米外，位移肉眼几乎不可见。
+
+这个距离**必须取自游戏自己的相机位置，不能取自动画后的当前位置**。宿主报的「相机到角色距离」
+是按相机当前所在位置算的，其中已经包含插件刚写下的后退量；用它再算后退量就是自我引用，
+每帧都会把相机推得更远——这正是曾经出现的「视角无限放大」。所以后退量按**游戏算出的原始相机位置**
+测量，该位置永远不含插件的写入，距离因此是常数。
+倍率小于 1 时相机不前进——那会把相机推进角色和场景几何里，此时只让模型看起来更小。
+
+钩子点是 `Lens.Framework.UpdateSource.RunAfterLateUpdate`，不是 URP 的渲染入口。
+这一点来自实测：早期版本钩 `UniversalRenderPipeline.RenderCameraStack`，日志显示位移已发布
+（`相机后退 33.895 米`）却在三秒后报「渲染钩子未运行任何帧」——那个入口在此版本根本不被调用。
+`RunAfterLateUpdate` 位于游戏相机控制器写完位置之后、渲染之前，是唯一能保证写入被本帧看到的位置，
+BetterPose 也已在该游戏上验证过它可用。
+
+写入后不在帧内还原（与渲染入口钩子不同），因此用「基准跟踪」防止累积：若下一次读到的位置
+仍是我们写下的值，说明没人重算，基准沿用上次记住的值；否则读到的就是游戏新算的位置，作为新基准。
+两种情况都只叠加一次位移。
+
+安装前会用引擎自己的 `il2cpp_runtime_invoke` 对直接调用做一次 ABI 比对。若拿不到所需引擎方法、
+ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一入口，宿主规定一个目标只能一个所有者），
+该选项会显示不可用并保持关闭，而不是让相机抖动或与游戏争抢位置。
+
+相机状态分三条日志，因为三种故障外观相同：`相机跟随已启用，相机后退 N 米`（Game 域已发布位移）、
+`LateUpdate 后钩子未能安装`（拿不到方法/ABI 不符/入口被占）、
+`钩子已安装但未在游戏线程上运行`（钩上了但没被调用）。
 
 ## Player Teleport
 
