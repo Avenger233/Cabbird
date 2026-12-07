@@ -56,11 +56,27 @@ constexpr double kDefaultFactor = 2.0;
 // would multiply the factor by ten every frame while the knob is held against the edge.
 constexpr double kSliderSpanFloor = 10.0;
 constexpr std::chrono::milliseconds kReapplyInterval{500};
+// Numpad arrows step the factor.
+//
+// With NumLock ON these are VK_NUMPAD4 / VK_NUMPAD6, which are unambiguous. With NumLock OFF the
+// numpad arrow position reports the SAME virtual key as the main keyboard's arrow, and the host's
+// key bitmap (filled from GetAsyncKeyState) cannot tell the two apart -- polling has no extended-key
+// bit. So the numpad keys are read by their NumLock-ON codes only: that keeps the behaviour
+// deterministic instead of quietly also firing on the main arrows the game may use for menus.
+constexpr int kNumpadLeft = VK_NUMPAD4;
+constexpr int kNumpadRight = VK_NUMPAD6;
+// One press moves the factor by this ratio, and holding it repeats at this interval.
+constexpr double kNumpadStep = 1.1;
+constexpr std::chrono::milliseconds kNumpadRepeat{120};
+constexpr std::chrono::milliseconds kNumpadDelay{400};
 
 struct Settings {
     int enabled{0};
     double factor{kDefaultFactor};
     int camera{0};
+    // Virtual-key code that opens or closes the window; 0 is "unbound", which is the default.
+    // Numpad arrow keys are handled separately and are not part of this binding.
+    unsigned int toggle_key{0};
     bool operator==(const Settings&) const = default;
 };
 // Hand-written rather than NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE because `camera` was added after
@@ -72,21 +88,26 @@ void from_json(const Json& json, Settings& settings) {
     settings.enabled = json.value("enabled", 0);
     settings.factor = json.value("factor", kDefaultFactor);
     settings.camera = json.value("camera", 0);
+    settings.toggle_key = json.value("toggleKey", 0u);
 }
 void to_json(Json& json, const Settings& settings) {
     json = Json{{"enabled", settings.enabled},
                 {"factor", settings.factor},
-                {"camera", settings.camera}};
+                {"camera", settings.camera},
+                {"toggleKey", settings.toggle_key}};
 }
 
 Json Schema() {
     // No "maximum": the schema states the only hard bound there is, and it is the one below.
     Json f = {{"type", "number"}, {"minimum", kMinimumFactor}};
-    return ObjectSchema({{"enabled", ToggleSchema()}, {"factor", f}, {"camera", ToggleSchema()}});
+    // A virtual-key code is 1..254; 0 means unbound.
+    Json key = {{"type", "integer"}, {"minimum", 0}, {"maximum", 255}};
+    return ObjectSchema({{"enabled", ToggleSchema()}, {"factor", f}, {"camera", ToggleSchema()},
+                         {"toggleKey", key}});
 }
 bool Valid(const Settings& s) {
     return Toggle(s.enabled) && Toggle(s.camera) && std::isfinite(s.factor) &&
-           s.factor >= kMinimumFactor;
+           s.factor >= kMinimumFactor && s.toggle_key <= 255u;
 }
 // A typed value is coerced into the accepted range instead of being discarded: below the floor
 // it becomes the floor, and a non-finite entry leaves the previous value alone.
@@ -126,7 +147,12 @@ struct Context {
     const CabbirdWindowServiceV1* windows{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
     const CabbirdHookServiceV1* hooks{};
+    const CabbirdInputServiceV1* input{};
     CabbirdGenerationHandleV1 window{}, cleanup{};
+    CabbirdGenerationHandleV1 toggle_hotkey{};
+    // Window-toggle binding state. Render and Game domains both read these; the callback writes.
+    std::atomic_bool capture_active{false};
+    std::atomic_bool hotkey_error{false};
     Settings settings;
     const Method* set_scale{};
     const Method* get_scale{};
@@ -136,6 +162,11 @@ struct Context {
     std::atomic_bool follow_camera{false};
     // The slider's own upper bound, Render domain only.
     float slider_span{static_cast<float>(kSliderSpanFloor)};
+    // Numpad repeat timing. Game domain only.
+    std::chrono::steady_clock::time_point numpad_next{};
+    bool numpad_held{};
+    // Set when the factor changed outside the window, so the change is still saved.
+    std::atomic_bool numpad_dirty{false};
     std::atomic_bool refresh{false};
     // Published from the Game domain so the window can say why the controls do nothing: either
     // the build has no usable engine method, or an engine-facing service is missing. Both are
@@ -164,6 +195,55 @@ struct Context {
     std::atomic_bool apply_failure_logged{}, restore_failure_logged{}, save_failure_logged{},
         draw_failure_logged{}, cleanup_failure_logged{}, camera_failure_logged{};
 };
+
+// Reads one key from the host's bitmap. The snapshot is a 256-bit field, one bit per virtual key.
+bool KeyDown(const CabbirdInputSnapshotV1& snapshot, unsigned key) noexcept {
+    return key < 256U && (snapshot.keys[key / 8U] & (1U << (key % 8U))) != 0;
+}
+
+// A window-toggle hotkey callback. It only flips the window; the scale itself keeps its own
+// switch, because opening the window must not silently enable scaling.
+void CABBIRD_CALL OnToggleHotkey(void* raw, CabbirdGenerationHandleV1 handle,
+                                 const CabbirdInputSnapshotV1*) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    try {
+        // A rebind in progress owns the keyboard: the key being pressed is the new binding, not
+        // a request to toggle.
+        if (c.capture_active.load()) return;
+        if (handle.id == 0 || handle.id != c.toggle_hotkey.id) return;
+        if (!c.windows || !c.windows->toggle || c.window.id == 0) return;
+        static_cast<void>(c.windows->toggle(c.windows->user, c.window));
+    } catch (...) {
+    }
+}
+
+// Binds the window-toggle key, or clears it when `key` is 0. Releasing the previous binding only
+// happens after the new one is accepted, so a failed bind leaves the old key working.
+CabbirdStatusV1 BindToggleHotkey(Context& c, const std::uint32_t key) {
+    CabbirdGenerationHandleV1 next{};
+    if (key != 0) {
+        if (!c.input || !c.input->register_hotkey) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        // The id carries the key so two different bindings are distinct generations.
+        const std::string id = "character-scale.toggle." + std::to_string(key);
+        CabbirdHotkeySpecV1 spec{sizeof(spec)};
+        spec.id = StringView(id);
+        spec.virtual_key = key;
+        // Extra modifiers are allowed so the key works with or without Shift/Ctrl held.
+        spec.flags = CABBIRD_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS;
+        const auto status =
+            c.input->register_hotkey(c.input->user, &spec, OnToggleHotkey, &c, &next);
+        if (!Succeeded(status)) return status;
+    }
+    if (c.toggle_hotkey.id != 0) {
+        const auto status = c.input->release_hotkey(c.input->user, c.toggle_hotkey);
+        if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
+            if (next.id != 0) static_cast<void>(c.input->release_hotkey(c.input->user, next));
+            return status;
+        }
+    }
+    c.toggle_hotkey = next;
+    return Ok();
+}
 
 // A one-shot informational record. Unlike LogOnce it takes an argument, and the caller has
 // already claimed the flag, so it never consults one.
@@ -396,10 +476,58 @@ CabbirdStatusV1 CABBIRD_CALL UpdateCamera(void* raw, const CabbirdIl2CppApiV1* a
     }
 }
 
+// Numpad arrows change the factor while the plugin is enabled. Reads the host's key bitmap, so
+// it needs no hotkey registration and cannot conflict with another plugin's bindings.
+void StepFromNumpad(Context& c) noexcept {
+    if (!c.input || !c.input->snapshot) return;
+    CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
+    if (!Succeeded(c.input->snapshot(c.input->user, &snapshot))) return;
+    // While the user is typing in the host UI the arrows belong to the text field.
+    if ((snapshot.capture_flags & (CABBIRD_INPUT_CAPTURE_V1_KEYBOARD |
+                                   CABBIRD_INPUT_CAPTURE_V1_TEXT)) != 0) {
+        c.numpad_next = {};
+        return;
+    }
+    const bool left = KeyDown(snapshot, kNumpadLeft);
+    const bool right = KeyDown(snapshot, kNumpadRight);
+    if (!left && !right) {
+        c.numpad_next = {};
+        c.numpad_held = false;
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!c.numpad_held) {
+        // First press acts immediately; holding waits out the delay before repeating.
+        c.numpad_held = true;
+        c.numpad_next = now + kNumpadDelay;
+    } else {
+        if (now < c.numpad_next) return;
+        c.numpad_next = now + kNumpadRepeat;
+    }
+    const double step = right ? kNumpadStep : 1.0 / kNumpadStep;
+    const double requested = c.factor.load() * step;
+    const double clamped = requested < kMinimumFactor ? kMinimumFactor : requested;
+    if (!std::isfinite(clamped)) return;
+    c.factor.store(clamped);
+    // Persisted through the same path the window uses: the slider is a view of this value, so a
+    // numpad change must survive a restart exactly like a drag does.
+    c.settings.factor = clamped;
+    c.refresh.store(true);
+    c.numpad_dirty.store(true);
+}
+
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
+        if (c.enabled.load()) StepFromNumpad(c);
         if (c.refresh.exchange(false)) c.nextApply = {};
+        // A numpad step changes the factor with the window possibly closed, so it is saved here
+        // rather than only in the window's change path.
+        if (c.numpad_dirty.exchange(false)) {
+            if (!c.config.Queue(Json(c.settings)))
+                LogOnce(c, c.save_failure_logged, "log.save_failed",
+                        "Character scale settings could not be queued for saving.");
+        }
         if (!c.enabled.load()) {
             // One restore pass per disable: the table is cleared afterwards, because re-writing a
             // target on every tick would fight a value the game has since set itself. A failed
@@ -533,6 +661,50 @@ void DrawContent(Context& c) {
     ui->checkbox(ui->user,
                  StringView(c.text.Text("settings.camera", "Move the camera back with the model")),
                  &s.camera);
+    // Numpad arrows are a fixed, unregistered binding: they read the key bitmap, so they need no
+    // hotkey slot and cannot collide with another plugin's bindings. Stated here because there is
+    // nowhere else the user could discover it.
+    ui->text(ui->user, StringView(c.text.Text("settings.numpad_hint",
+                                              "Numpad arrows change the factor")));
+    // The window-toggle key. Default is unbound; pressing the button starts a capture, and the
+    // next key the user presses becomes the binding. This polls `was_pressed` rather than using a
+    // dedicated capture entry point, which is what the other plugins do and the only one this ABI
+    // exposes.
+    const bool capturing = c.capture_active.load();
+    {
+        std::string label = capturing ? c.text.Text("hotkey.capture", "Press a key...")
+                                      : Format(c.text, "hotkey.toggle", "Window toggle key: {0}",
+                                               {s.toggle_key == 0
+                                                    ? c.text.Text("hotkey.none", "Unassigned")
+                                                    : std::to_string(s.toggle_key)});
+        label += "###character-scale.toggle-key";
+        if (ui->button(ui->user, StringView(label), 0.0f, 0.0f)) {
+            c.capture_active.store(!capturing);
+            c.hotkey_error.store(false);
+        }
+    }
+    if (c.capture_active.load() && c.input && c.input->was_pressed) {
+        for (std::uint32_t key = 1; key < 255; ++key) {
+            int pressed = 0;
+            if (!Succeeded(c.input->was_pressed(c.input->user, key, &pressed)) || !pressed) continue;
+            if (key == VK_ESCAPE) {
+                // Esc cancels and keeps whatever was bound before.
+                c.capture_active.store(false);
+                break;
+            }
+            if (!Succeeded(BindToggleHotkey(c, key))) {
+                c.hotkey_error.store(true);
+            } else {
+                s.toggle_key = key;
+                c.hotkey_error.store(false);
+                c.capture_active.store(false);
+            }
+            break;
+        }
+    }
+    if (c.hotkey_error.load())
+        ui->text(ui->user, StringView(c.text.Text("hotkey.error",
+                                                  "Could not bind the hotkey, it may be in use")));
     if (ui->button(ui->user, StringView(c.text.Text("settings.reset", "Restore original size")), 0.0f,
                    0.0f)) {
         s.enabled = 0;
@@ -568,8 +740,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         const auto before = c.settings;
         DrawContent(c);
         if (c.settings != before && Valid(c.settings)) {
-            c.enabled.store(c.settings.enabled);
+                c.enabled.store(c.settings.enabled);
             c.factor.store(c.settings.factor);
+            c.follow_camera.store(c.settings.camera != 0);
+            c.refresh.store(true);
+            if (!c.config.Queue(Json(c.settings)))
             c.follow_camera.store(c.settings.camera != 0);
             c.refresh.store(true);
             if (!c.config.Queue(Json(c.settings)))
@@ -596,6 +771,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->input = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
         if (!c->ui || !c->ui->text || !c->ui->checkbox || !c->ui->slider_float || !c->ui->button ||
             !c->ui->input_double || !c->il2cpp || !c->il2cpp->with_runtime || !c->windows ||
             !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
@@ -620,9 +796,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (c->hooks && (!c->hooks->create || !c->hooks->release || !c->hooks->begin_callback ||
                          !c->hooks->end_callback))
             c->hooks = nullptr;
+        if (c->input && (!c->input->register_hotkey || !c->input->release_hotkey ||
+                         !c->input->snapshot || !c->input->was_pressed))
+            c->input = nullptr;
         c->enabled.store(c->settings.enabled);
         c->factor.store(c->settings.factor);
         c->follow_camera.store(c->settings.camera != 0);
+        // The saved binding is restored here; a key that another plugin already owns simply
+        // fails to bind and the window reports it, rather than blocking the whole plugin.
+        if (c->settings.toggle_key != 0 && c->input && !Succeeded(BindToggleHotkey(*c, c->settings.toggle_key))) {
+            c->hotkey_error.store(true);
+            c->settings.toggle_key = 0;
+        }
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(),
                                                                  &c->cleanup);
         if (!Succeeded(cleanup)) return cleanup;
@@ -662,6 +847,10 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         // The hook is a render-domain resource: release it before anything else, and only then
         // let the cleanup pass run.
         c.camera.Release(c.hooks);
+        if (c.toggle_hotkey.id != 0 && c.input && c.input->release_hotkey) {
+            const auto status = c.input->release_hotkey(c.input->user, c.toggle_hotkey);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.toggle_hotkey = {};
+        }
         auto result = c.config.Stop() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id) {
             const auto status = c.windows->release_window(c.windows->user, c.window);
