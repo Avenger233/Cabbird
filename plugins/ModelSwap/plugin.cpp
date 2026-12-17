@@ -59,7 +59,7 @@ struct Swap {
     }
     void Add(std::int32_t row, Object* model, CabbirdIl2CppGCHandleV1 handle) {
         handles.push_back(handle);
-        models[row] = model;
+        models.emplace(row, model);
     }
     const CabbirdIl2CppServiceV2* service;
     std::vector<CabbirdIl2CppGCHandleV1> handles;
@@ -79,6 +79,8 @@ public:
         using cabbird::sdk::StringView;
         const std::string type = std::string(kTable) + "TDUnit";
         method_ = r.Method(type, "get_model", "System.String[]", {}, false);
+        const auto* row_class = r.Api().v1.il2cpp_object_get_class(row);
+        native::Require(r.Api().v1.il2cpp_class_is_valuetype(row_class), "TDUnit row is not a boxed value type");
         const auto boxed = r.Api().il2cpp_field_get_offset(r.Field(type, "rowOffset", "System.Int32"));
         const auto header = static_cast<std::size_t>(static_cast<const char*>(r.Api().v1.il2cpp_object_unbox(row)) -
             reinterpret_cast<const char*>(row));
@@ -90,11 +92,11 @@ public:
         request.detour = reinterpret_cast<void*>(Detour);
         request.passthrough = &passthrough_;
         request.label = StringView("cabbird.model-swap.model");
-        active_.store(this, std::memory_order_release);
         if (!cabbird::sdk::Succeeded(service_->create(service_->user, &request, &info_))) {
             if (!info_.handle.id) active_.store(nullptr, std::memory_order_release);
             throw std::runtime_error("Unit model hook is unavailable");
         }
+        active_.store(this, std::memory_order_release);
     }
     bool Release() noexcept {
         swap_.store(nullptr);
@@ -357,16 +359,18 @@ std::shared_ptr<const Swap> BuildSwap(native::Runtime& r, const CabbirdIl2CppSer
                                       const UnitMap& wanted) {
     if (wanted.empty()) return nullptr;
     auto swap = std::make_shared<Swap>(service);
+    swap->handles.reserve(wanted.size());
     for (const auto& [target, source] : wanted) {
         auto* targetRow = Row(r, target);
         auto* sourceRow = Row(r, source);
         if (!targetRow || !sourceRow) continue;
         hook.Install(r, targetRow);
+        const auto row_offset = r.Read<std::int32_t>(targetRow, "rowOffset", "System.Int32");
         auto* model = Call(r, sourceRow, "get_model", "System.String[]");
         if (!model) continue;
         const auto handle = r.Api().v1.il2cpp_gchandle_new(model, false);
         native::Require(handle != nullptr, "GC handle for the source model is unavailable");
-        swap->Add(r.Read<std::int32_t>(targetRow, "rowOffset", "System.Int32"), model, handle);
+        swap->Add(row_offset, model, handle);
     }
     return swap;
 }
@@ -439,6 +443,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         }
         if (read_catalog) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "Model swap: unit catalog refreshed");
         if (wanted != c.applied) {
+            c.hook.Publish(nullptr);
             c.hook.Publish(BuildSwap(r, c.il2cpp, c.hook, wanted));
             c.applied = std::move(wanted);
             c.reload = true;
@@ -522,7 +527,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             for (const auto& label : category_labels) category_items.push_back(StringView(label));
             std::size_t category = static_cast<std::size_t>(std::clamp(settings.sourceCategory, 0, 3));
             if (ui->combo(ui->user, StringView(c.text.Text("source.category", "Source category")),
-                    category_items.data(), category_items.size(), &category)) {
+                    category_items.data(), category_items.size(), &category) &&
+                static_cast<int>(category) != settings.sourceCategory) {
                 settings.sourceCategory = static_cast<int>(category);
                 settings.sourceUnit = 0;
                 changed = true;
@@ -565,6 +571,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             std::size_t target{};
             const auto target_found = std::find_if(target_rows.begin(), target_rows.end(),
                 [&](const ModelRow& row) { return row.unit == settings.targetUnit; });
+            if (target_found != target_rows.end())
+                target = static_cast<std::size_t>(target_found - target_rows.begin());
             if (ui->combo(ui->user, StringView(c.text.Text("target", "Target character")),
                     target_items.data(), target_items.size(), &target)) {
                 settings.targetUnit = target_rows[target].unit;

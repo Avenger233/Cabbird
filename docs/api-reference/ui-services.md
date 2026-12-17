@@ -23,7 +23,7 @@
 > 把窗口句柄或字体句柄留到下一帧再用，是未定义行为。
 
 ## 2. `cabbird.ui`（v1）入口
-
+按头文件顺序（**顺序即 ABI**，新入口只能追加在末尾）：
 
 **窗口与布局**：`set_next_window_size`、`begin_window`、`end_window`、
 `set_next_window_size_constraints`、`get_window_size`、`same_line`、`set_cursor_pos_x`、
@@ -55,7 +55,6 @@
 | `draw_screen_primitives` | 在 `on_draw` 内批量绘制位于宿主插件窗口下方的屏幕图元 |
 | `checkbox_square` | 方形复选框，值变化时返回 1 |
 | `button_selected` | 带选中状态和禁用状态的按钮；标签可换行，高度为 0 时按内容确定 |
-
 | `combo` | 下拉选择；选项数组和每个字符串视图仅借用至本次调用结束，`selected_index` 在合法选择变化时回写 |
 访问每个可选尾字段前，必须同时检查 `struct_size` 和函数指针，不能要求旧宿主提供新表的 `sizeof`：
 
