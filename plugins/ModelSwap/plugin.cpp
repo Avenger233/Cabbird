@@ -80,7 +80,7 @@ public:
         const std::string type = std::string(kTable) + "TDUnit";
         method_ = r.Method(type, "get_model", "System.String[]", {}, false);
         const auto* row_class = r.Api().v1.il2cpp_object_get_class(row);
-        native::Require(r.Api().v1.il2cpp_class_is_valuetype(row_class), "TDUnit row is not a boxed value type");
+        native::Require(r.Api().il2cpp_class_is_valuetype(row_class), "TDUnit row is not a boxed value type");
         const auto boxed = r.Api().il2cpp_field_get_offset(r.Field(type, "rowOffset", "System.Int32"));
         const auto header = static_cast<std::size_t>(static_cast<const char*>(r.Api().v1.il2cpp_object_unbox(row)) -
             reinterpret_cast<const char*>(row));
