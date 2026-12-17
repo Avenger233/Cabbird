@@ -7,6 +7,7 @@
 #include "cabbird/plugin_capability_policy.hpp"
 #include "cabbird/plugin_dependency_resolver.hpp"
 #include "cabbird/plugin_manual_map.hpp"
+#include "cabbird/plugin_load_policy.hpp"
 #include "cabbird/plugin_native_dependency.hpp"
 #include "cabbird/plugin_package.hpp"
 #include "cabbird/plugin_profile.hpp"
@@ -5196,6 +5197,14 @@ bool PluginManager::LoadBinary(
         Log(CABBIRD_CORE_LOG_LEVEL_V1_ERROR, std::move(message));
     };
 
+    const auto policy_error = cabbird::PluginLoadPolicyError(
+        shadow_generation.manifest.id, shadow_generation.manifest.version.ToString());
+    if (!policy_error.empty()) {
+        reject(policy_error);
+        discard_shadow();
+        return false;
+    }
+
     const cabbird::PluginCapabilityGrant grant =
         cabbird::ResolvePluginCapabilityGrant(&shadow_generation.manifest);
     if (!grant.IsEnforceable()) {
@@ -5329,6 +5338,13 @@ bool PluginManager::LoadBinary(
         if (plugin->view.id != shadow_generation.plugin_id) {
             reject("plugin identity mismatch: manifest=" + shadow_generation.plugin_id +
                     " descriptor=" + plugin->view.id);
+            unload_module(plugin->module);
+            discard_shadow();
+            return false;
+        }
+        const auto descriptor_error = cabbird::PluginLoadPolicyError(plugin->view.id, plugin->view.version);
+        if (!descriptor_error.empty() || plugin->view.version != shadow_generation.manifest.version.ToString()) {
+            reject(descriptor_error.empty() ? "plugin version mismatch between manifest and DLL descriptor" : descriptor_error);
             unload_module(plugin->module);
             discard_shadow();
             return false;

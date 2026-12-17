@@ -13,7 +13,7 @@
 | 帧率解锁（FPS Unlock） | `uiharu.fps-unlock` | Uiharu | 解锁帧率上限并关闭垂直同步 |
 | Player Teleport | `cabbird.player-teleport` | Cabbird | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
 | FakeUID | `cabbird.fake-uid` | Cabbird | 替换本地 UID 水印文本 |
-| Damage Multiplier（倍攻） | `cabbird.damage-replay` | Cabbird | 分别选择自己与两名联机队友的伤害倍攻 |
+| Damage Multiplier（倍攻） | `cabbird.damage-replay` | Cabbird | 仅对本机玩家的伤害倍攻 |
 | Entity Teleport | `cabbird.entity-teleport` | Cabbird | 筛选实体、指定坐标或带到玩家身边 |
 | Move Speed | `cabbird.move-speed` | Cabbird | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 全局速度（Global Speed） | `uiharu.global-speed` | Uiharu | 缩放全局时间速度 |
@@ -32,11 +32,10 @@
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | 第一人称视角（First Person） | `cabbird.first-person` | Cabbird | 自动跟随角色双眼、手动眼高与前后偏移、FOV 和自身模型隐藏 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
-| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
+| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
-| 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
-| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉与米砂专属宿舍造型、衣物贴合、原生骨骼动态及分部位不透明度 |
+| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉与米砂已拥有的专属宿舍造型、衣物贴合、原生骨骼动态及分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
@@ -312,23 +311,18 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 ## 倍攻（Damage Multiplier）
 
 通过游戏完整伤害流程重放玩家的普通伤害，不修改原始伤害数值。
-界面提供总开关、自己与最多两名在场队友的独立开关，以及每次命中的总调用次数（1–1024，默认 10）；1 只保留原调用。
-队友开关显示游戏内名字和显示 UID，按实际玩家 ID 保存选择；切换角色或名单重排不改变选择。离线玩家不显示为占位行，最近两名设置过开关的队友会保留选择；设置新队友时可替换离场玩家的记录。
-新配置默认选择自己和两名队友，只重放已选择玩家同步到本机伤害流程的命中。名单尚未识别的玩家不会重放，本机未执行的远端命中无法重放。
-队友命中时先通过游戏原生 `WorldHelper.RequestEnterBattle` 请求把本机玩家登记为该目标的战斗参与者，沿用游戏的战斗关系、阵营与冷却检查。额外副本通过游戏 setter 清除复制继承的 `isRemote`，原始命中保留远端属性与来源归属。
-额外副本按目标的实际结算归属处理：本机结算时进入完整伤害流程；远端结算时先恢复复制方法遗漏的原命中战斗记录，再为每份副本通过 `CreateRelatedVerifyInfo` 生成独立的子记录，再交给游戏的 `BuffService.AddRemoteElement` 序列化并排队转发，保留队友的攻击来源。远端队友攻击无法通过常规 `BeforeExecute` 的本机攻击者检查，因此这些已收到的命中直接进入原生转发入口。
-每次启用后只读观察游戏的 `BattleService.AddHurtInfo` 和 `BattleService.AddBuffInfo`，分别记录本机扣血上报和副本远端转发请求的首次缺失、首次匹配，以及目标结算状态和入战请求状态。远端请求进入队列不代表服务器已经确认扣血。
-持续伤害等未校验元素类型、范围外来源和当前受控玩家自身受到的伤害只执行原调用。
+界面提供总开关与每次命中的总调用次数（1–1024，默认 10）；1 只保留原调用。
+只重放本机玩家及其所属攻击来源的命中，队友和其他玩家的命中始终只执行原调用，不提供队友开关。
+持续伤害等未校验元素类型、未知来源和当前受控玩家自身受到的伤害也只执行原调用。
 
-原伤害调用恰好一次。每份额外伤害都使用游戏对象池租借、游戏复制方法生成的新 uniqueId 与独立池身份，
-并保留当前碰撞、暴击随机值和攻击者位置输入；每次消费前先准备下一份，最多同时持有两份未消费副本。
-不会重用已经执行结束的元素，也不通过直接改 HP 或只制造飘字实现效果。受控玩家、接收者或副本生命周期变化时停止额外调用，
-交给伤害流程的副本由游戏回收，远端转发仅保留序列化协议对象，输入副本序列化后回池。兼容资料和元数据任一失配即停止绑定，元数据就绪后自动重试。
+原伤害调用恰好一次。每份额外伤害都由游戏对象池租借，并通过游戏复制方法取得新的 uniqueId 与独立池身份，
+保留碰撞、暴击随机值和攻击者位置输入。每次消费前先准备下一份，最多同时持有两份未消费副本。
+受控玩家、接收者或副本生命周期变化时停止额外调用；兼容资料或元数据失配时停止绑定。
 
-设置继续通过 `damage-replay-settings` schema 1 保存，新增 `selfEnabled` 和最多两条 `playerSelections`（玩家 ID、开关），Worker 落盘、停止补写、加载恢复。
-旧配置的 `includeOtherPlayers` 保留为未设置过的队友的默认值；旧配置缺少此字段时默认开启，自己默认开启，已有倍率与总开关继续保留。
-关闭窗口不关闭功能，可从管理页重新打开。窗口不显示说明、状态和统计；正常等待安静，真实故障分类去重写日志。
-停止会撤销 Hook、排空回调并释放 RuntimeType 的 GC handle。原生回归不代表当前游戏或服务器已经接受额外伤害。
+设置通过 `damage-replay-settings` schema 1 保存，Worker 落盘、停止补写、加载恢复。
+旧配置的队友字段不再参与执行；保留总开关与倍率，旧的自己开关关闭时保持停用。
+关闭窗口不关闭功能，停止时撤销 Hook、排空回调并释放 RuntimeType 的 GC handle。
+构建验证不代表当前游戏或服务器已经接受额外伤害。
 
 ## Entity Teleport
 
@@ -516,7 +510,7 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 ## 特殊宿舍服装（SpecialDormOutfit）
 
-只处理小玉与米砂的专属宿舍造型，普通宿舍睡衣不在选单中。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
+只处理小玉与米砂已拥有的专属宿舍造型，普通宿舍睡衣不在选单中。游戏背包同步后必须检测到对应睡衣物品的实际数量大于零，且该物品的睡衣模型必须与选中造型匹配，才提供应用开关；未拥有或尚无法确认时不替换模型，已有显示模型也会恢复。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
 
 已应用造型的衣物不透明度和本地肤色覆盖实时更新，不需要重新应用。小玉分为双层蕾丝袖子、外衣与装饰、内裤、丝袜四组；米砂分为外衣与装饰、内裤、丝袜三组，均为 0–100%，眼罩独立跟随头部且不参与透明度调整。设置由宿主保存，停用时恢复原模型。
 
@@ -532,12 +526,11 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 ## Kibo 功能插件
 
-在插件管理器中分别启用所需插件。战斗工具补充能量、隐身、捕捉冷却、脱战、怪物行为、杀戮光环与无限冲刺，
+在插件管理器中分别启用所需插件。战斗工具补充能量、隐身、捕捉冷却、脱战、怪物行为与无限冲刺，
 无敌、暴击、倍攻和技能冷却继续使用各自插件。Buff 管理支持查看原生 Buff 的效果与剩余时间、收藏和单独停用。
 
 试用奇波提供本地奇波、因子、属性、皮肤、预设、编队与骑乘。奇波家园用于资料导出和放生：先扫描并筛选，
 确认名单后分批执行，仅将回执与仓库核对均确认移除的奇波计入成功，失败不会抹去此前成功结果。
-外观与角色试用提供主角衣柜、角色与奇波皮肤、宿舍外观和本地角色试用，支持记录保存、恢复、清除和角色属性设置。
 
 家园自动化可独立开启浇水、收获、补种、牧场与奖励，或执行一次农田操作、领取家园奖励。
 勾选“领奖时不弹窗”后，插件领取后的 6 秒内不弹出家园奖励窗口，奖励照常入包；采集建筑改为逐栋领取，货币快满上限的留给手动领取。石磨与工坊的领取不受此开关影响；客户端缺少逐栋领取所需的方法时，改回一次全部领取，弹窗同样不显示。
@@ -655,3 +648,12 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 把每次技能状态变化与替换写入运行日志。
 
 保存项：两个开关。
+
+## 旧插件限制
+
+新宿主拒绝所有版本的 `cabbird.dorm-outfit`（源码保留在 `plugins/DormOutfit/`，以 `ARCHIVED.md` 标记归档）和
+`cabbird.appearance-tools`（源码已删除），不再构建或发布这两个包。
+`cabbird.combat-tools` 最低为 1.2.0，`cabbird.damage-replay` 与
+`cabbird.special-dorm-outfit` 最低为 1.1.0。
+限制由宿主同时检查包 manifest 和 DLL 描述符，包版本与 DLL 版本必须一致，适用于首次加载与热重载。
+修改 manifest 版本或插件目录名不会使旧 DLL 获准加载。

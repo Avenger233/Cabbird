@@ -1,5 +1,9 @@
 # Built-in package declarations. cabbird_add_plugin owns staging and installation.
 
+set(CABBIRD_PLUGIN_ROOT "${CMAKE_CURRENT_BINARY_DIR}/package")
+include("${CMAKE_CURRENT_LIST_DIR}/RemoveRetiredPluginPackages.cmake")
+unset(CABBIRD_PLUGIN_ROOT)
+
 if(CABBIRD_BUILD_BUILTIN_PLUGINS)
 cabbird_add_plugin(RouteCapture
     SOURCES plugins/RouteCapture/plugin.cpp
@@ -100,13 +104,6 @@ cabbird_add_plugin(HomeAutomation
     SHARED_ASSET plugins/shared/assets/names.json)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
-cabbird_add_plugin(DormOutfit
-    SOURCES plugins/DormOutfit/plugin.cpp
-    MANIFEST plugins/DormOutfit/manifest.json
-    PACKAGE_NAME DormOutfit)
-target_link_libraries(DormOutfit PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(DormOutfit PRIVATE /utf-8)
-
 cabbird_add_plugin(SpecialDormOutfit
     SOURCES plugins/SpecialDormOutfit/plugin.cpp
     MANIFEST plugins/SpecialDormOutfit/manifest.json
@@ -137,15 +134,6 @@ cabbird_add_plugin(CombatTools
     PACKAGE_NAME CombatTools)
 target_link_libraries(CombatTools PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(CombatTools PRIVATE /utf-8)
-
-cabbird_add_plugin(AppearanceTools
-    SOURCES plugins/AppearanceTools/plugin.cpp plugins/AppearanceTools/runtime.cpp
-        plugins/AppearanceTools/world.cpp plugins/AppearanceTools/world_dorm.cpp
-        plugins/AppearanceTools/world_wardrobe.cpp
-    MANIFEST plugins/AppearanceTools/manifest.json
-    PACKAGE_NAME AppearanceTools)
-target_link_libraries(AppearanceTools PRIVATE nlohmann_json::nlohmann_json)
-target_compile_options(AppearanceTools PRIVATE /utf-8)
 
 cabbird_add_plugin(ExplorationTools
     SOURCES plugins/ExplorationTools/plugin.cpp
@@ -471,6 +459,12 @@ endif()
 # Each preview build refreshes the same package inventory as the release.
 get_property(CABBIRD_BUILTIN_PLUGIN_TARGETS GLOBAL PROPERTY CABBIRD_RELEASE_PLUGIN_TARGETS)
 if(TARGET cabbird_platform_preview)
+    add_custom_target(cabbird_preview_retired_packages
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCABBIRD_PLUGIN_ROOT=$<TARGET_FILE_DIR:cabbird_platform_preview>/Cabbird/plugins"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RemoveRetiredPluginPackages.cmake"
+        VERBATIM)
+    add_dependencies(cabbird_platform_preview cabbird_preview_retired_packages)
     foreach(cabbird_plugin_target IN LISTS CABBIRD_BUILTIN_PLUGIN_TARGETS)
         get_target_property(cabbird_package_name ${cabbird_plugin_target} CABBIRD_PACKAGE_NAME)
         get_target_property(cabbird_manifest ${cabbird_plugin_target} CABBIRD_PACKAGE_MANIFEST)
