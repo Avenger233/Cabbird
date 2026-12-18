@@ -19,7 +19,7 @@ struct LookSettings{bool enabled{},skinTone{true};std::array<float,4> opacity{10
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LookSettings,enabled,skinTone,opacity)
 struct Settings{bool enabled{true},interfaceModels{true},inertiaEnabled{true};std::map<std::string,LookSettings> looks;};
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings,enabled,interfaceModels,inertiaEnabled,looks)
-struct Outfit{std::string key,characterKey,character,outfitKey,outfit;int hero{},unit{},item{};std::vector<int> groups;};
+struct Outfit{std::string key;int hero{},unit{},item{};std::vector<int> groups;};
 struct ProfileJob {int unit{};std::filesystem::path garment,partition,skin;std::atomic<int> phase{};special_dorm::GarmentProfile garmentData;special_dorm::PartitionProfile partitionData;special_dorm::SkinProfile skinData;std::string error;};
 struct InterfaceSource {special_dorm::ManagedRef object;special_dorm::RetargetSpec spec;special_dorm::ManagedRef owner,visibility;};
 struct HeroRow{int hero{},worldUnit{},dormUnit{};};
@@ -33,7 +33,6 @@ struct DormCatalog {
  bool synced{};
 };
 struct UiLabels {
- std::array<std::string,2> section;
  std::string enabled,tone;
  std::array<std::string,4> opacity;
 };
@@ -398,6 +397,14 @@ bool Section(const CabbirdUiServiceV1* ui,const std::array<std::string,2>& title
 std::array<std::string,2> SectionTitles(const std::string& label,const std::string& id) {
  return {label+"  +###"+id,label+"  -###"+id};
 }
+std::string_view OutfitNameWithoutCharacter(std::string_view character, std::string_view name) {
+ if (character.empty() || !name.starts_with(character)) return name;
+ const auto suffix = name.substr(character.size());
+ for (const std::string_view separator : {"\u00b7", "\u30fb"}) {
+  if (suffix.starts_with(separator) && suffix.size() > separator.size()) return suffix.substr(separator.size());
+ }
+ return name;
+}
 void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1* ui)noexcept{auto& c=*static_cast<Context*>(raw);try{
  constexpr auto required=offsetof(CabbirdUiServiceV1,slider_float)+sizeof(ui->slider_float);
  if(!ui||ui->struct_size<required||!ui->button||!ui->checkbox||!ui->slider_float||!ui->text)return;
@@ -429,9 +436,8 @@ void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1* ui)noexcept{auto& c=*
   const std::string_view heroArgs[]{heroId};
   const auto character=look.character.empty()?c.text.Format("character.id","Hero {0}",heroArgs):look.character;
   const auto name=look.name.empty()?c.text.Text("outfit.special","Special dorm outfit"):look.name;
-  const std::string_view titleArgs[]{character,name};
-  const auto titles=tuned!=c.labels.end()?tuned->second.section:
-      SectionTitles(c.text.Format("outfit.section","{0} - {1}",titleArgs),"outfit-"+look.key);
+  const std::string_view titleArgs[]{character,OutfitNameWithoutCharacter(look.character,name)};
+  const auto titles=SectionTitles(c.text.Format("outfit.section","{0} - {1}",titleArgs),"outfit-"+look.key);
   if(!Section(ui,titles,c.expanded.contains(look.key))){c.expanded.erase(look.key);continue;}
   c.expanded.insert(look.key);
   if(!look.owned){
@@ -474,7 +480,7 @@ void PrepareUi(Context& c){
  c.globalLabels={c.text.Text("action.apply","Apply / rebuild selected outfits"),c.text.Text("global.enabled","Enable special dorm outfits"),c.text.Text("global.interfaces","Include character UI / PV models"),c.text.Text("global.inertia","Garment inertia and external motion")};
  const char* keys[]{"opacity.sleeves","opacity.coat","opacity.underwear","opacity.stockings"};
  const char* labels[]{"Lace sleeves opacity","Outer outfit and decorations opacity","Underwear opacity","Stockings opacity"};
- for(const auto& outfit:c.outfits){UiLabels ui;auto character=c.text.Text(outfit.characterKey,outfit.character),look=c.text.Text(outfit.outfitKey,outfit.outfit);std::string_view args[]{character,look};ui.section=SectionTitles(c.text.Format("outfit.section","{0} - {1}",args),"outfit-"+outfit.key);
+ for(const auto& outfit:c.outfits){UiLabels ui;
   ui.enabled=c.text.Text("outfit.enabled","Apply this outfit")+"###enabled-"+outfit.key;
   ui.tone=c.text.Text("outfit.skin","Local skin tone override")+"###skin-"+outfit.key;
   for(int group:outfit.groups)ui.opacity[group]=c.text.Text(keys[group],labels[group])+"###opacity-"+outfit.key+"-"+std::to_string(group);
@@ -495,7 +501,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output)noe
  };c->retarget.beforeRelease=[context](special_dorm::Runtime& r){ClearAppearance(*context,r);};c->retarget.log=logger;c->partitions.log=logger;c->retarget.afterPose=[context](special_dorm::Runtime& r){for(auto& [id,skin]:context->skins)skin->Refresh(r);context->partitions.AfterPose(r);Snapshot(*context);};
  std::size_t size{};auto status=c->core->plugin_directory(c->core->user,nullptr,&size);if(!Succeeded(status)&&status.code!=CABBIRD_STATUS_V1_BUFFER_TOO_SMALL)return status;std::string directory(size,'\0');status=c->core->plugin_directory(c->core->user,directory.data(),&size);if(!Succeeded(status))return status;while(!directory.empty()&&directory.back()=='\0')directory.pop_back();auto assets=std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()),directory.size()))/"assets";
  auto read=[&](const std::string& file){std::ifstream input(assets/file);native::Require(bool(input),"Outfit data unavailable: "+file);return Json::parse(input);};auto roster=read("outfits.json");std::set<int> heroes,units;native::Require(!roster.at("outfits").empty()&&roster.at("outfits").size()<=64,"Invalid special outfit count");
- for(const auto& row:roster.at("outfits")){Outfit outfit{row.at("key"),row.at("characterKey"),row.at("character"),row.at("outfitKey"),row.at("outfit"),row.at("hero"),row.at("unit"),row.at("item"),row.at("groups").get<std::vector<int>>()};native::Require(heroes.insert(outfit.hero).second&&units.insert(outfit.unit).second,"Duplicate special outfit entry");for(int group:outfit.groups)native::Require(group>=0&&group<4,"Invalid outfit opacity group");
+ for(const auto& row:roster.at("outfits")){Outfit outfit{row.at("key"),row.at("hero"),row.at("unit"),row.at("item"),row.at("groups").get<std::vector<int>>()};native::Require(heroes.insert(outfit.hero).second&&units.insert(outfit.unit).second,"Duplicate special outfit entry");for(int group:outfit.groups)native::Require(group>=0&&group<4,"Invalid outfit opacity group");
   auto job=std::make_unique<ProfileJob>();job->unit=outfit.unit;job->garment=assets/row.at("garment").get<std::string>();job->partition=assets/row.at("partition").get<std::string>();job->skin=assets/row.at("skin").get<std::string>();c->profiles.emplace(outfit.unit,std::move(job));
   c->opacity.rendererGroups[outfit.unit]=row.at("opacityGroups").get<std::map<std::string,int>>();c->outfits.push_back(std::move(outfit));
  }
