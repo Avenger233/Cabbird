@@ -18,6 +18,7 @@
 | Move Speed | `cabbird.move-speed` | Cabbird | 角色及坐骑移动倍率、飞行坐骑升降倍率 |
 | 全局速度（Global Speed） | `uiharu.global-speed` | Uiharu | 缩放全局时间速度 |
 | 角色模型放大（Character Scale） | `cabbird.character-scale` | Cabbird | 放大或缩小当前受控角色的模型，可让相机跟随 |
+| 角色模型替换（Model Swap） | `cabbird.model-swap` | Cabbird | 用游戏内已有角色模型替换目标角色模型，仅在本机显示 |
 | Story Tools | `cabbird.story-tools` | Cabbird | 剧情、选项、教学与引导处理、任务脱困及已达标奖励领取 |
 | Free Flight | `cabbird.free-flight` | Cabbird | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | Cabbird | 当前受控英雄的游戏原生无敌效果 |
@@ -122,6 +123,7 @@
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
 | 第一人称视角（First Person） | `config-first-person-settings.json` |
+| 角色模型替换（Model Swap） | `config-model-swap-categories-settings.json` |
 | 特殊宿舍服装（SpecialDormOutfit） | `config-special-dorm-outfit-settings.json` |
 | 家园奇波排班 | `config-home-kibo-planner-settings.json` |
 | 抓工作奇波 | `config-work-kibo-settings.json` |
