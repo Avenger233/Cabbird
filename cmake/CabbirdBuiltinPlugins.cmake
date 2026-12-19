@@ -272,6 +272,17 @@ cabbird_add_plugin(SpecialKiboMarkers
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(Radar
+    SOURCES plugins/Radar/plugin.cpp
+    MANIFEST plugins/Radar/manifest.json
+    PACKAGE_NAME Radar)
+target_link_libraries(Radar PRIVATE nlohmann_json::nlohmann_json)
+get_target_property(radar_compile_options Radar COMPILE_OPTIONS)
+list(REMOVE_ITEM radar_compile_options /EHsc)
+set_property(TARGET Radar PROPERTY COMPILE_OPTIONS "${radar_compile_options}")
+target_compile_options(Radar PRIVATE /utf-8 /EHa)
+set_property(TARGET Radar PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+
 cabbird_add_plugin(MapMarkers
     SOURCES plugins/MapMarkers/plugin.cpp
     MANIFEST plugins/MapMarkers/manifest.json
